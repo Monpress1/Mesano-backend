@@ -6,13 +6,30 @@ const http = require('http');
 // WARNING: Data will be lost when the server restarts.
 // For production, you would connect to a database here (e.g., Firebase, MongoDB).
 const users = new Map();
+const sessions = new Map(); // Maps tokens to user data
 const posts = [];
-const clients = new Map(); // Maps user IDs to WebSocket connections
+const sponsoredApps = [
+    { name: 'AppFlow', description: 'Your all-in-one productivity tool.', imageUrl: 'https://via.placeholder.com/50/FFC0CB?text=AF', link: 'https://example.com/appflow' },
+    { name: 'ChatPal', description: 'AI-powered conversations.', imageUrl: 'https://via.placeholder.com/50/87CEEB?text=CP', link: 'https://example.com/chatpal' },
+];
+
+// Helper function to generate a simple session token
+function generateToken() {
+    return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+}
+
+// Function to validate a token and return the user
+function validateToken(token) {
+    if (sessions.has(token)) {
+        return sessions.get(token);
+    }
+    return null;
+}
 
 // Create a simple HTTP server to attach the WebSocket server to
 const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('Maseno Mingle WebSocket server is running');
+    res.end('Mesano WebSocket server is running');
 });
 
 // Create a WebSocket server attached to the HTTP server
@@ -23,84 +40,154 @@ console.log('Server starting...');
 wss.on('connection', ws => {
     console.log('New client connected.');
 
-    // When a client connects, send them the current list of posts
-    ws.send(JSON.stringify({ type: 'initial_posts', data: posts }));
-
     ws.on('message', message => {
         try {
             const data = JSON.parse(message);
-            console.log('Received message:', data.type);
+            console.log('Received action:', data.action);
 
-            switch (data.type) {
-                case 'new_post':
-                    // Assign the post a unique ID and timestamp
-                    const newPost = {
-                        ...data.post,
-                        id: Date.now(),
-                        date: new Date().toLocaleDateString() + ' ' + new Date().toLocaleTimeString()
-                    };
-                    posts.unshift(newPost); // Add to the beginning of the posts array
+            switch (data.action) {
+                case 'register':
+                    const { username, email, password, age, profilePic } = data;
+                    if (Array.from(users.values()).some(user => user.email === email)) {
+                        ws.send(JSON.stringify({ status: 'error', message: 'User already exists.' }));
+                    } else {
+                        const newUser = { username, email, password, age, profilePic, friends: [] };
+                        users.set(username, newUser);
+                        
+                        // Generate a new token for the user
+                        const token = generateToken();
+                        sessions.set(token, newUser); // Store the user data with the token
+                        
+                        ws.send(JSON.stringify({
+                            status: 'success',
+                            action: 'register',
+                            token: token,
+                            user: newUser
+                        }));
+                    }
+                    break;
 
-                    // Broadcast the new post to all connected clients
-                    wss.clients.forEach(client => {
-                        if (client.readyState === WebSocket.OPEN) {
-                            client.send(JSON.stringify({ type: 'post_update', data: newPost }));
+                case 'login':
+                    const { username: loginUsername, password: loginPassword } = data;
+                    const user = users.get(loginUsername);
+                    if (user && user.password === loginPassword) {
+                        // Generate a new token for the user
+                        const token = generateToken();
+                        sessions.set(token, user); // Store the user data with the token
+                        
+                        ws.send(JSON.stringify({
+                            status: 'success',
+                            action: 'login',
+                            token: token,
+                            user: user
+                        }));
+                    } else {
+                        ws.send(JSON.stringify({ status: 'error', message: 'Invalid username or password.' }));
+                    }
+                    break;
+                
+                case 'reconnect':
+                    const { token: reconnectToken } = data;
+                    const reconnectUser = validateToken(reconnectToken);
+                    if (reconnectUser) {
+                        ws.send(JSON.stringify({
+                            status: 'success',
+                            action: 'reconnect',
+                            user: reconnectUser
+                        }));
+                    } else {
+                        ws.send(JSON.stringify({ status: 'error', message: 'Invalid session token. Please log in again.' }));
+                    }
+                    break;
+
+                case 'fetch_data':
+                    const { token: fetchDataToken } = data;
+                    const fetchUser = validateToken(fetchDataToken);
+                    if (fetchUser) {
+                        // Gather all data required by the frontend
+                        const allUsers = Array.from(users.values());
+                        const userFriends = allUsers.filter(u => fetchUser.friends.includes(u.username));
+                        
+                        ws.send(JSON.stringify({
+                            status: 'success',
+                            action: 'fetch_data',
+                            users: allUsers,
+                            friends: userFriends,
+                            posts: posts,
+                            sponsoredApps: sponsoredApps
+                        }));
+                    } else {
+                        ws.send(JSON.stringify({ status: 'error', message: 'Authentication failed.' }));
+                    }
+                    break;
+
+                case 'post':
+                    const postUser = validateToken(data.token);
+                    if (postUser) {
+                        const newPost = {
+                            author: postUser.username,
+                            content: data.content,
+                            timestamp: Date.now(),
+                            likes: 0
+                        };
+                        posts.unshift(newPost);
+                        
+                        // Broadcast the new post to all clients
+                        wss.clients.forEach(client => {
+                            if (client.readyState === WebSocket.OPEN) {
+                                client.send(JSON.stringify({ type: 'new_post', payload: newPost }));
+                            }
+                        });
+                    } else {
+                        ws.send(JSON.stringify({ status: 'error', message: 'Invalid token.' }));
+                    }
+                    break;
+                
+                case 'add_friend':
+                    const addFriendUser = validateToken(data.token);
+                    if (addFriendUser) {
+                        const friendUsername = data.friend;
+                        const friendExists = users.has(friendUsername);
+                        if (friendExists) {
+                            addFriendUser.friends.push(friendUsername);
+                            ws.send(JSON.stringify({ status: 'success', message: `Added ${friendUsername} as a friend.` }));
+                        } else {
+                            ws.send(JSON.stringify({ status: 'error', message: 'User not found.' }));
                         }
-                    });
-                    break;
-
-                case 'user_signup':
-                    const { username, email, password } = data.user;
-                    if (users.has(email)) {
-                        ws.send(JSON.stringify({ type: 'error', message: 'User already exists.' }));
                     } else {
-                        // In a real app, you would hash the password.
-                        users.set(email, { username, email, password, profileCompleted: false, bio: '', profilePic: '' });
-                        ws.send(JSON.stringify({ type: 'success', message: 'Account created successfully.' }));
+                        ws.send(JSON.stringify({ status: 'error', message: 'Invalid token.' }));
                     }
                     break;
-
-                case 'user_login':
-                    const { email: loginEmail, password: loginPassword } = data.user;
-                    const user = users.get(loginEmail);
-                    if (user && user.password === loginPassword) { // Simple password check, not secure for production
-                        // Store the user ID in the WebSocket to map it to their connection
-                        clients.set(loginEmail, ws);
-                        ws.send(JSON.stringify({ type: 'login_success', user: user }));
+                
+                case 'chat':
+                    const chatUser = validateToken(data.token);
+                    if (chatUser) {
+                        const chatMessage = {
+                            from: chatUser.username,
+                            text: data.text,
+                            timestamp: Date.now()
+                        };
+                        // Broadcast the chat message to all clients
+                        wss.clients.forEach(client => {
+                            if (client.readyState === WebSocket.OPEN) {
+                                client.send(JSON.stringify({ type: 'chat_message', payload: chatMessage }));
+                            }
+                        });
                     } else {
-                        ws.send(JSON.stringify({ type: 'error', message: 'Invalid email or password.' }));
-                    }
-                    break;
-
-                case 'user_profile_update':
-                    const { email: profileEmail, bio, profilePic } = data.user;
-                    const existingUser = users.get(profileEmail);
-                    if (existingUser) {
-                        existingUser.bio = bio;
-                        existingUser.profilePic = profilePic;
-                        existingUser.profileCompleted = true;
-                        ws.send(JSON.stringify({ type: 'profile_saved', user: existingUser }));
-                    } else {
-                        ws.send(JSON.stringify({ type: 'error', message: 'User not found.' }));
+                        ws.send(JSON.stringify({ status: 'error', message: 'Invalid token.' }));
                     }
                     break;
                 
                 default:
-                    console.log('Unknown message type:', data.type);
+                    console.log('Unknown action:', data.action);
             }
         } catch (error) {
-            console.error('Failed to parse message:', error.message);
+            console.error('Failed to parse message or handle action:', error.message);
         }
     });
 
     ws.on('close', () => {
         console.log('Client disconnected.');
-        // Remove client from the map when they disconnect
-        clients.forEach((client, email) => {
-            if (client === ws) {
-                clients.delete(email);
-            }
-        });
     });
 
     ws.on('error', error => {
